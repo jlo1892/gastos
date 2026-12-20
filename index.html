@@ -6964,8 +6964,59 @@ document.addEventListener('keydown',function(ev){
  else if(k==='c'){ev.preventDefault();view='cuadre';renderApp();}
  else if(k==='/'){ev.preventDefault();view='movimientos';renderApp();const s0=document.querySelector('[name=search]');if(s0)s0.focus();}
 });
+
+/* Spending cap: separate from the monthly allocation and envelope balances. */
+function periodCapValidDay(day){
+ if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day))return false;
+ const parsed=new Date(day+'T12:00:00Z');
+ return !isNaN(parsed)&&parsed.toISOString().slice(0,10)===day;
+}
+function periodCapTotals(records,start,end,limit){
+ const spent=records.reduce((total,e)=>{
+  if(!e||e.deleted||e.kind!=='expense')return total;
+  const day=localDay(e.date),amount=Number(e.amount);
+  return day>=start&&day<=end&&Number.isFinite(amount)&&amount>0?total+Math.round(amount*100):total;
+ },0);
+ return {spent:spent/100,remaining:(Math.round(limit*100)-spent)/100};
+}
+function periodCapMoney(value){
+ return new Intl.NumberFormat(LANG==='en'?'en-MX':'es-MX',{style:'currency',currency:'MXN',minimumFractionDigits:2,maximumFractionDigits:2}).format(value);
+}
+function periodCapCard(){
+ const cfg=control().periodSpendingCap;
+ if(!cfg||!periodCapValidDay(cfg.start)||!periodCapValidDay(cfg.end)||cfg.start>cfg.end||!Number.isFinite(cfg.limit)||cfg.limit<=0)return '';
+ const totals=periodCapTotals(entries(),cfg.start,cfg.end,cfg.limit),ended=today()>cfg.end,over=totals.remaining<0;
+ const label=ended?tr('Cierre del tope de gasto','Spending cap closed'):over?tr('Por encima de tu tope hasta el ','Over your cap through ')+shortDate(cfg.end):tr('Te queda para gastar hasta el ','Left to spend through ')+shortDate(cfg.end);
+ return '<section class="v3-card v3-plan-summary" aria-label="'+esc(tr('Tope de gasto','Spending cap'))+'"><div class="v3-plan-income"><span>'+esc(label)+'</span><strong class="period-cap-private">'+periodCapMoney(over&&!ended?-totals.remaining:totals.remaining)+'</strong></div><p class="v3-hint">'+esc(shortDate(cfg.start)+' → '+shortDate(cfg.end))+'<span class="period-cap-private"> · '+tr('Gastado: ','Spent: ')+periodCapMoney(totals.spent)+' / '+periodCapMoney(cfg.limit)+'</span></p><p class="v3-hint">'+tr('Incluye los gastos registrados del periodo, fijos y variables.','Includes recorded fixed and variable expenses in this period.')+'</p>'+uxButton(tr('Editar tope de gasto','Edit spending cap'),'nav','ajustes','quiet')+'</section>';
+}
+const periodCapHome=nativeHome;
+nativeHome=function(s){return periodCapCard()+periodCapHome(s);};
+const periodCapPlan=nativePlan;
+nativePlan=function(){const html=periodCapPlan();return selectedMonth===month()&&financeTab==='gastos'?periodCapCard()+html:html;};
+const periodCapSettings=settingsView;
+settingsView=function(){
+ const html=periodCapSettings();if(view!=='ajustes')return html;
+ const cfg=control().periodSpendingCap||{};
+ return '<section class="s-card"><h2>'+tr('Tope de gasto por fechas','Spending cap by date')+'</h2><p>'+tr('Un límite aparte del plan mensual. Cuenta todos los gastos registrados dentro de las fechas, ambas incluidas.','A separate limit from the monthly plan. Counts all recorded expenses within the dates, inclusive.')+'</p><form id="period-cap-form" class="period-cap-private">'+field(tr('Desde','From'),input('start',cfg.start||today(),'date','required'))+field(tr('Hasta (incluido)','Through (inclusive)'),input('end',cfg.end||today(),'date','required'))+field(tr('Tope total en pesos','Total cap in pesos'),input('limit',cfg.limit||'','number','min="0.01" max="999999999" step="0.01" required'))+'<button type="submit" class="sbtn primary">'+tr('Guardar tope de gasto','Save spending cap')+'</button></form></section>'+html;
+};
+const periodCapRender=renderApp;
+renderApp=function(){
+ periodCapRender();
+ const form=$('period-cap-form');if(!form)return;
+ form.onsubmit=async function(ev){
+  ev.preventDefault();if(busy)return;
+  const data=new FormData(form),start=String(data.get('start')||''),end=String(data.get('end')||''),raw=Number(data.get('limit'));
+  form.querySelector('button[type=submit]').disabled=true;
+  const ok=await mutate(()=>{
+   if(!periodCapValidDay(start)||!periodCapValidDay(end)||end<start||!Number.isFinite(raw)||raw<0.01||raw>999999999)throw Error(tr('Revisa el monto y las fechas del tope.','Check the cap amount and dates.'));
+   control().periodSpendingCap={start,end,limit:round(raw)};
+  });
+  renderApp();if(ok)toast(tr('Tope de gasto guardado','Spending cap saved'),'#0e7651');
+ };
+};
+
 window.SaldoControl={control,stats,accountBalance,currentPlan,entries,paid,left,nextPay,show,addEntry,mutate,getView:()=>view,addReserve,weekRange,configuredWeek};
 })();
 
-</script></body>
+</script><style>.v4-private .period-cap-private{visibility:hidden}</style></body>
 </html>
