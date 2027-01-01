@@ -7009,26 +7009,47 @@ renderApp=function(){
   form.querySelector('button[type=submit]').disabled=true;
   const ok=await mutate(()=>{
    if(!periodCapValidDay(start)||!periodCapValidDay(end)||end<start||!Number.isFinite(raw)||raw<0.01||raw>999999999)throw Error(tr('Revisa el monto y las fechas del tope.','Check the cap amount and dates.'));
-   control().periodSpendingCap={start,end,limit:round(raw)};
+   const old=control().periodSpendingCap||{},plan=currentPlan(month());
+   const next={start,end,limit:round(raw),cycleMonth:month(),cycleStart:old.cycleMonth===month()&&periodCapValidDay(old.cycleStart)&&old.cycleStart<=start?old.cycleStart:start};
+   if(data.get('capVarsEnabled')&&plan){
+    next.variables={};
+    for(const item of Object.values(plan.items||{}).filter(i=>i.type==='envelope')){
+     const amount=Number(data.get('capVar_'+item.id)||0);
+     if(!Number.isFinite(amount)||amount<0||amount>999999999)throw Error(tr('Revisa los variables de la quincena.','Check the period variable commitments.'));
+     next.variables[item.id]=round(amount);
+    }
+   }
+   control().periodSpendingCap=next;
   });
   renderApp();if(ok)toast(tr('Tope de gasto guardado','Spending cap saved'),'#0e7651');
  };
 };
 
 
-/* A cap aligned with the explicit pay period bounds the weekly projection. */
-function capWeeklyLimit(records,fixed,cfg,week,day,local,roundMoney){
- const t=periodCapTotals(records,cfg.start,cfg.end,cfg.limit);
- const pending=roundMoney(fixed.reduce((n,i)=>{
+
+/* Keep the monthly discretionary guide separate from available payroll cash.
+   Optional per-period variable allocations are stored in the user's own plan. */
+function capDayDiff(a,b){return Math.round((new Date(a+'T12:00:00Z')-new Date(b+'T12:00:00Z'))/86400000);}
+function capUnpaid(records,items,cfg,local,roundMoney){
+ return roundMoney(items.reduce((n,i)=>{
   const paid=records.reduce((total,e)=>e&&!e.deleted&&e.kind==='expense'&&e.envelope===i.id&&local(e.date)>=cfg.start&&local(e.date)<=cfg.end&&Number(e.amount)>0?total+Math.round(Number(e.amount)*100):total,0)/100;
   return n+Math.max(0,Number(i.amount)-paid);
  },0));
- const margin=roundMoney(t.remaining-pending);
- const diff=(a,b)=>Math.round((new Date(a+'T12:00:00Z')-new Date(b+'T12:00:00Z'))/86400000);
- const days=Math.max(1,diff(cfg.end,day)+1);
- const weekDays=Math.max(0,Math.min(days,diff(week.end,day)+1));
- const capLeft=roundMoney(Math.max(0,margin)*weekDays/days);
- return {limit:cfg.limit,spent:t.spent,remaining:t.remaining,pending,margin,capLeft,days,weekDays};
+}
+function capWeeklyLimit(records,fixed,variables,cfg,week,day,monthEnd,monthlyRemaining,local,roundMoney){
+ const t=periodCapTotals(records,cfg.start,cfg.end,cfg.limit);
+ const pending=capUnpaid(records,fixed,cfg,local,roundMoney),margin=roundMoney(t.remaining-pending);
+ const monthDays=Math.max(1,capDayDiff(monthEnd,day)+1),weekDays=Math.max(0,Math.min(monthDays,capDayDiff(week.end,day)+1));
+ const payDays=Math.max(1,capDayDiff(cfg.end,day)+1),payWeekDays=Math.min(weekDays,payDays);
+ const monthFree=Math.max(0,monthlyRemaining);
+ const monthlyWeekly=roundMoney(monthFree*weekDays/monthDays);
+ const freeToPay=roundMoney(monthFree*Math.min(payDays,monthDays)/monthDays);
+ const configured=cfg.variables&&variables.every(i=>Object.prototype.hasOwnProperty.call(cfg.variables,i.id));
+ const variablePending=configured?capUnpaid(records,variables.map(i=>({id:i.id,amount:cfg.variables[i.id]})),cfg,local,roundMoney):null;
+ const cashMargin=configured?roundMoney(margin-variablePending):null;
+ const cashWeekly=configured?roundMoney(Math.max(0,cashMargin)*payWeekDays/payDays):null;
+ const bridgeGap=configured?roundMoney(Math.max(0,freeToPay-cashMargin)):null;
+ return {limit:cfg.limit,spent:t.spent,remaining:t.remaining,pending,margin,variablePending,cashMargin,cashWeekly,monthlyWeekly,monthlyRemaining,freeToPay,bridgeGap,monthDays,weekDays,payDays};
 }
 const capWeeklyPrevious=applyWeeklyBudget;
 applyWeeklyBudget=function(s,m){
@@ -7039,39 +7060,57 @@ applyWeeklyBudget=function(s,m){
     !Number.isFinite(cfg.limit)||cfg.limit<=0||day<cfg.start||day>cfg.end||
     cfg.start!==p.last||cfg.end!==v3AddKey(p.next,-1))return s;
  const fixed=(s.items||[]).filter(i=>i.type!=='envelope'&&dueDate(i,m)<=cfg.end);
- const q=capWeeklyLimit(entries(),fixed,cfg,{end:s.weekEnd},day,localDay,round);
- q.plannedWeek=s.week;
- s.capWeekly=q;
- if(q.capLeft<s.week){
-   s.week=round(q.capLeft);
-   s.weeklyBase=round(s.week+(s.weeklySpent||0));
-   s.weeklyExtra=0;s.weeklyCarry=0;
-   s.daily=round(s.week/Math.max(1,s.weekDaysLeft||1));
+ const vars=(s.items||[]).filter(i=>i.type==='envelope');
+ const monthEnd=keyI(new Date(Number(m.slice(0,4)),Number(m.slice(5)),0));
+ let monthlyRemaining=s.free;
+ // When two consecutive pay periods belong to the same budget month,
+ // retain the first period's actual discretionary spending.
+ if(cfg.cycleMonth===m&&periodCapValidDay(cfg.cycleStart)&&cfg.cycleStart<cfg.start){
+   const S=new Date(cfg.cycleStart+'T00:00:00'),flows=v3PeriodFlows(S,S,new Date(+new Date()+1));
+   monthlyRemaining=round(s.monthlyBase-flows.spent+flows.extra);
+   s.free=monthlyRemaining;
  }
+ const w=configuredWeek(),weekEnd=keyI(new Date(+w.end-1));
+ const q=capWeeklyLimit(entries(),fixed,vars,cfg,{end:weekEnd},day,monthEnd,monthlyRemaining,localDay,round);
+ s.capWeekly=q;
+ s.week=round(q.monthlyWeekly);
+ s.weeklyBase=round(s.week+(s.weeklySpent||0));
+ s.weeklyExtra=0;s.weeklyCarry=0;
+ s.daily=round(s.week/Math.max(1,q.weekDays));
  return s;
 };
 const capWeeklyHero=hero;
 hero=function(s){
  let h=capWeeklyHero(s);const q=s.capWeekly;if(!q)return h;
- const sentence=q.margin<0
-   ?tr('Faltan ','Short by ')+periodCapMoney(-q.margin)+tr(' para cubrir los fijos antes del próximo pago respetando tu tope.',' for fixed expenses before payday while respecting your cap.')
-   :tr('Tu semana respeta el tope después de apartar los fijos pendientes.','Your week respects the cap after reserving pending fixed payments.');
- return h.replace(/<p class="v3-hero-sentence">[\s\S]*?<\/p>/,'<p class="v3-hero-sentence">'+esc(sentence+' '+v3WaitText(s))+'</p>');
+ const freeLabel=tr('Libre semanal del plan mensual','Weekly free in the monthly plan');
+ const sentence=q.cashWeekly===null
+   ?tr('Aún falta apartar los variables de esta quincena en Ajustes; no es efectivo disponible.','Allocate this period’s variable commitments in Settings; this is not available cash.')
+   :tr('Libre semanal respaldado por el tope: ','Weekly free backed by the cap: ')+periodCapMoney(Math.min(q.monthlyWeekly,q.cashWeekly))+
+     (q.bridgeGap>0?' · '+tr('Falta cubrir ','Additional funding needed: ')+periodCapMoney(q.bridgeGap)+tr(' antes del próximo pago.',' before payday.'):'');
+ return h.replace(tr('Libre para gastar esta semana','Free to spend this week'),freeLabel)
+ .replace(/<p class="v3-hero-sentence">[\s\S]*?<\/p>/,'<p class="v3-hero-sentence">'+esc(sentence)+'</p>');
 };
 const capWeeklyMath=v3MathSheet;
 v3MathSheet=function(){
  const s=stats(month()),q=s.capWeekly;if(!q)return capWeeklyMath();
- const row=(l,v,cls='')=>'<div class="v3-math-row '+cls+'"><span>'+esc(l)+'</span><b>'+esc(periodCapMoney(v))+'</b></div>';
- const text=tr('Tu plan del mes sigue siendo una proyección. Para esta semana uso también tu tope hasta el próximo pago; los pagos fijos pendientes se reservan una sola vez.','Your monthly plan is a projection. This week also respects your cap until payday; pending fixed payments are reserved once.');
- const body='<p class="v3-hint">'+esc(text)+'</p><div class="v3-math">'
+ const row=(l,v,cls='')=>'<div class="v3-math-row '+cls+'"><span>'+esc(l)+'</span><b>'+esc(v===null?tr('Por definir','Not set'):periodCapMoney(v))+'</b></div>';
+ const mo=v3Month(s),body='<p class="v3-hint">'+esc(tr('El libre del mes descuenta todos tus fijos, variables y ahorro. La guía semanal usa lo que queda del mes; el tope de la quincena indica cuánto de esa guía está respaldado.','Monthly free deducts all fixed, variable and savings allocations. The weekly guide spreads the remaining month; the pay-period cap indicates how much is backed.'))+'</p><div class="v3-math">'
+   +row(tr('Ingreso previsto del mes','Expected monthly income'),mo.income)
+   +row(tr('Fijos del mes','Monthly fixed'),-mo.fixedPlanned)
+   +row(tr('Variables del mes','Monthly variables'),-mo.varPlanned)
+   +row(tr('Ahorro y metas','Savings and goals'),-mo.reserves)
+   +row(tr('Libre del mes después de gastos libres','Monthly free after discretionary spending'),q.monthlyRemaining,'sub')
+   +row(tr('Libre semanal del plan mensual','Weekly free in monthly plan'),q.monthlyWeekly,'total')
+   +'</div><div class="v3-math">'
    +row(tr('Tope del periodo','Period cap'),q.limit)
    +row(tr('Gastos registrados en el periodo','Recorded period expenses'),-q.spent)
    +row(tr('Fijos pendientes antes del próximo pago','Unpaid fixed expenses before payday'),-q.pending)
-   +row(tr('Margen hasta el próximo pago','Margin through payday'),q.margin,'sub')
-   +row(tr('Libre semanal según el plan mensual','Weekly free under monthly plan'),q.plannedWeek)
-   +row(tr('Libre esta semana','Free this week'),s.week,'total')+'</div>'
-   +'<p class="v3-hint">'+esc(tr('El margen del tope todavía debe cubrir los gastos variables que falten; no es un saldo bancario.','The cap margin must still cover remaining variable spending; it is not a bank balance.'))+'</p>'
-   +'<div class="ux-detail-actions">'+uxButton(icon('calendar',17)+tr('Cambiar inicio de semana o próximo pago','Change week start or payday'),'week-setup','','quiet')+'</div>';
+   +row(tr('Variables pendientes de la quincena','Pending variable commitments for the pay period'),q.variablePending===null?null:-q.variablePending)
+   +row(tr('Libre respaldado hasta el próximo pago','Free backed through payday'),q.cashMargin,'sub')
+   +row(tr('Libre semanal respaldado por el tope','Weekly free backed by cap'),q.cashWeekly===null?null:Math.min(q.monthlyWeekly,q.cashWeekly),'total')
+   +row(tr('Aportación adicional para alcanzar tu guía hasta el próximo pago','Additional funding to achieve guide through payday'),q.bridgeGap)
+   +'</div><p class="v3-hint">'+esc(tr('El tope es un límite planificado, no un saldo bancario ni un depósito confirmado.','The cap is a planned limit, not a bank balance or a confirmed deposit.'))+'</p>'
+   +'<div class="ux-detail-actions">'+uxButton(tr('Configurar tope y variables de la quincena','Set cap and period variable allocations'),'nav','ajustes','quiet')+'</div>';
  return detailShell(tr('¿Cómo se calcula tu semana?','How your week is calculated'),body);
 };
 const capWeeklyCard=periodCapCard;
@@ -7079,8 +7118,22 @@ periodCapCard=function(){
  const h=capWeeklyCard();if(!h)return h;
  const s=stats(month()),q=s.capWeekly;if(!q)return h;
  const end=shortDate(control().periodSpendingCap.end);
+ const reserves=tr('Fijos pendientes: ','Pending fixed payments: ')+periodCapMoney(q.pending)+' · '+tr('Variables pendientes: ','Pending variables: ')+(q.variablePending===null?tr('Por definir','Not set'):periodCapMoney(q.variablePending))+' · '+tr('Libre del tope: ','Free within the cap: ')+(q.cashMargin===null?'—':periodCapMoney(q.cashMargin));
  return h.replace(tr('Te queda para gastar hasta el ','Left to spend through ')+end,tr('Saldo del tope hasta el ','Cap balance through ')+end)
- .replace('</section>','<p class="v3-hint period-cap-private">'+esc(tr('Fijos pendientes: ','Pending fixed payments: ')+periodCapMoney(q.pending)+' · '+tr('Margen tras fijos: ','Margin after fixed: ')+periodCapMoney(q.margin))+'</p></section>');
+ .replace('</section>','<p class="v3-hint period-cap-private">'+esc(reserves)+'</p></section>');
+};
+const capVariableSettings=settingsView;
+settingsView=function(){
+ const h=capVariableSettings();if(view!=='ajustes')return h;
+ const cfg=control().periodSpendingCap||{},plan=currentPlan(month());
+ if(!plan)return h;
+ const vars=Object.values(plan.items||{}).filter(i=>i.type==='envelope');
+ const values=cfg.variables||{};
+ const fields='<fieldset style="border:1px solid var(--line,#ddd);padding:12px;margin:10px 0;border-radius:12px"><legend>'+tr('Variables apartados en estas fechas','Variable commitments for these dates')+'</legend>'
+  +'<label class="ux-checkbox"><input type="checkbox" name="capVarsEnabled" '+(cfg.variables?'checked':'')+'><span>'+tr('Apartar variables de esta quincena','Reserve variables for this pay period')+'</span></label>'
+  +'<p class="v3-hint">'+tr('Anota el monto total de cada presupuesto que corresponde a estas fechas, incluyendo lo ya gastado. Cero si corresponde a la próxima quincena.','Set the total amount for these dates, including what was already spent. Zero if assigned to the next payday.')+'</p>'
+  +vars.map(i=>field(esc(i.name),input('capVar_'+i.id,values[i.id]??0,'number','min="0" max="999999999" step="0.01"'))).join('')+'</fieldset>';
+ return h.replace('<button type="submit" class="sbtn primary">'+tr('Guardar tope de gasto','Save spending cap'),fields+'<button type="submit" class="sbtn primary">'+tr('Guardar tope de gasto','Save spending cap'));
 };
 
 window.SaldoControl={control,stats,accountBalance,currentPlan,entries,paid,left,nextPay,show,addEntry,mutate,getView:()=>view,addReserve,weekRange,configuredWeek};
